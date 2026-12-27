@@ -10,6 +10,8 @@ permissions:
 
 jobs:
   regression:
+    # Opt in by ending the last commit message on master with @@.
+    if: github.event_name == 'workflow_dispatch' || endsWith(github.event.head_commit.message, '@@')
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     defaults:
