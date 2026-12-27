@@ -1,0 +1,70 @@
+name: NPC regression
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      COURSIER_REPOSITORIES: https://repo.maven.apache.org/maven2
+      OBJCACHE: ccache
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned RISC-V tests
+        uses: actions/checkout@v6
+        with:
+          repository: NJU-ProjectN/riscv-tests-am
+          ref: 676cbc7a4e520fca1c3d4dd1b586b2550769e02e
+          path: riscv-tests-am
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/npc"
+          echo "TMPDIR=$RUNNER_TEMP/npc" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ccache verilator libcapstone-dev libreadline-dev \
+            g++-riscv64-linux-gnu libc6-dev-riscv64-cross
+          # AM links its own runtime. The Linux cross sysroot lacks the RV32 soft-float stub.
+          mkdir -p "$RUNNER_TEMP/rv32/gnu"
+          touch "$RUNNER_TEMP/rv32/gnu/stubs-ilp32.h"
+          echo "C_INCLUDE_PATH=$RUNNER_TEMP/rv32" >> "$GITHUB_ENV"
+          version=$(cat ysyxSoC/.mill-version)
+          curl -fsSL --retry 3 "https://github.com/com-lihaoyi/mill/releases/download/$version/$version" -o "$RUNNER_TEMP/mill"
+          chmod +x "$RUNNER_TEMP/mill"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Build ysyxSoC
+        run: |
+          verilator --version
+          riscv64-linux-gnu-gcc --version
+          make -C ysyxSoC verilog 2>&1 | tee "$TMPDIR/soc.log"
+
+      - name: Run Hello, CPU Tests, RISC-V Tests and MicroBench
+        timeout-minutes: 130
+        run: |
+          echo "Testing $GITHUB_SHA"
+          bash run-four.sh 2>&1 | tee "$TMPDIR/run.log"
+
+      - name: Save logs for this commit
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: npc-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/npc/**/*.log
+          if-no-files-found: warn
+          retention-days: 14
