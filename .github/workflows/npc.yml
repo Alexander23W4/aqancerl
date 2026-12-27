@@ -19,9 +19,14 @@ jobs:
       COURSIER_REPOSITORIES: https://repo.maven.apache.org/maven2
       OBJCACHE: ccache
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      # The repository has unrelated gitlinks without a root .gitmodules.
+      - name: Check out the exact CPU commit without submodules
+        run: |
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Check out pinned RISC-V tests
         uses: actions/checkout@v6
@@ -59,6 +64,19 @@ jobs:
         run: |
           echo "Testing $GITHUB_SHA"
           bash run-four.sh 2>&1 | tee "$TMPDIR/run.log"
+
+      # Surface the end of the failing command in the check-run API too.
+      - name: Report failure context
+        if: failure()
+        run: |
+          log="$TMPDIR/run.log"
+          if [[ ! -s "$log" ]]; then log="$TMPDIR/soc.log"; fi
+          if [[ -s "$log" ]]; then
+            tail -c 4000 "$log" | python3 -c '
+          import sys
+          data = sys.stdin.read().replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print("::error title=NPC failure log::" + data)'
+          fi
 
       - name: Save logs for this commit
         if: always()
