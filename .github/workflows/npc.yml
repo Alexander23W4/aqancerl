@@ -11,7 +11,7 @@ permissions:
 jobs:
   regression:
     # Opt in by ending the last commit message on master with @@.
-    if: github.event_name == 'workflow_dispatch' || endsWith(github.event.head_commit.message, '@@')
+    if: &run_npc github.event_name == 'workflow_dispatch' || endsWith(github.event.head_commit.message, '@@')
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     defaults:
@@ -22,7 +22,8 @@ jobs:
       OBJCACHE: ccache
     steps:
       # The repository has unrelated gitlinks without a root .gitmodules.
-      - name: Check out the exact CPU commit without submodules
+      - &checkout_cpu
+        name: Check out the exact CPU commit without submodules
         run: |
           git init -q
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
@@ -68,17 +69,18 @@ jobs:
           bash run-four.sh 2>&1 | tee "$TMPDIR/run.log"
 
       # Surface the end of the failing command in the check-run API too.
-      - name: Report failure context
+      - &report_failure
+        name: Report failure context
         if: failure()
         run: |
-          log="$TMPDIR/run.log"
-          if [[ ! -s "$log" ]]; then log="$TMPDIR/soc.log"; fi
-          if [[ -s "$log" ]]; then
+          for log in "$RUNNER_TEMP/sta.log" "$RUNNER_TEMP/npc/run.log" "$RUNNER_TEMP/npc/soc.log"; do
+            [[ -s "$log" ]] || continue
             tail -c 4000 "$log" | python3 -c '
           import sys
           data = sys.stdin.read().replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
           print("::error title=NPC failure log::" + data)'
-          fi
+            break
+          done
 
       - name: Save logs for this commit
         if: always()
@@ -88,3 +90,77 @@ jobs:
           path: ${{ runner.temp }}/npc/**/*.log
           if-no-files-found: warn
           retention-days: 14
+
+  sta:
+    name: Yosys synthesis, STA and PPA record
+    if: *run_npc
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout_cpu
+
+      - name: Refresh example3 from this commit's CPU RTL
+        run: |
+          make -C npc ssyn .SHELLFLAGS=-ec
+          cmp npc/_syn_rtl/*.v yosys-sta1/example3/*.v
+
+      - name: Install Yosys
+        uses: YosysHQ/setup-oss-cad-suite@v4
+        with:
+          version: '2025-11-24'
+          github-token: ${{ github.token }}
+
+      - name: Prepare iEDA and Nangate45
+        working-directory: yosys-sta1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libunwind-dev liblzma-dev
+          mkdir -p bin pdk
+          base=https://ysyx.oscc.cc/slides/resources/archive
+          for tool in ieda nangate45; do
+            curl -fsSL --retry 3 "$base/$tool.tar.bz2" -o "$tool.tar.bz2"
+          done
+          sha256sum -c <<'CHECKSUMS'
+          ead96ca63dcc9e6a9de4923f2690f29822a38820e7429fe87c1996d5de03dc37  ieda.tar.bz2
+          072091a1648bf037d3427a81efd30ff3e35f6e2ab27d85bc14d8540546d2e25b  nangate45.tar.bz2
+          CHECKSUMS
+          tar -xjf ieda.tar.bz2 -C bin
+          tar -xjf nangate45.tar.bz2 -C pdk
+          test -x bin/iEDA
+          test -s pdk/nangate45/lib/Nangate45_typ.lib
+          yosys -V
+
+      - name: Synthesize example3 and run static timing and power analysis
+        run: |
+          make -C yosys-sta1 sta IVERILOG_SYN=3 2>&1 | tee "$RUNNER_TEMP/sta.log"
+
+      - name: Record results for this commit
+        working-directory: yosys-sta1
+        run: |
+          version="${GITHUB_SHA:0:12}-$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          make record IVERILOG_SYN=3 VERSION="$version" 2>&1 | tee -a "$RUNNER_TEMP/sta.log"
+          grep -Fxq "## $version" syn_history.txt
+          awk -v heading="## $version" '$0 == heading { found=1 } found' syn_history.txt > record.txt
+          {
+            echo "## NPC · Nangate45 · 500 MHz · $version"
+            echo '```text'
+            cat record.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - *report_failure
+
+      - name: Archive synthesis reports and history
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: sta-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            yosys-sta1/result/
+            yosys-sta1/record.txt
+            yosys-sta1/syn_history.txt
+            ${{ runner.temp }}/sta.log
+          retention-days: 90
