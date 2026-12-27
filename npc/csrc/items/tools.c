@@ -148,6 +148,10 @@ void prt_gprs() {
 
 
 void statistical_print(){
+    unsigned dcache_hits, dcache_misses, dcache_bypasses;
+    top->dcache_stats(&dcache_hits, &dcache_misses, &dcache_bypasses);
+    printf("[DCACHE] hits=%u misses=%u bypasses=%u\n",
+           dcache_hits, dcache_misses, dcache_bypasses);
     printf("[CIRCLE] %" PRIu64 "\n", cpu.mcycle);
     printf("[INSTR] %d\n", instr_amt);
     if(instr_amt != 0){

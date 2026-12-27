@@ -208,6 +208,7 @@ SYN_SRCS = vsrc/ysyx_26040135.v \
            vsrc/pipeline/_WBU.v \
            vsrc/dbg_register.v \
            vsrc/compo/icache.v \
+           vsrc/compo/dcache.v \
            vsrc/compo/clint.v \
            vsrc/compo/xbar.v
 

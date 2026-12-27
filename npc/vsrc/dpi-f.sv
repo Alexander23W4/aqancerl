@@ -1,5 +1,12 @@
 // DPI-C interfaces(SV feature):
 
+export "DPI-C" function dcache_stats;
+function void dcache_stats(output int unsigned hits, misses, bypasses);
+    hits = lsu.dcache_hits;
+    misses = lsu.dcache_misses;
+    bypasses = lsu.dcache_bypasses;
+endfunction
+
 // 在cpp中, 仿真的时候 会自动生成 Vtop_Dpi.h, 声明 extern int halt(int *endprog);
 
 // ⭐: 引出ebreak到顶层

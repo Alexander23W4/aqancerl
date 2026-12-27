@@ -87,12 +87,54 @@ module ysyx_26040135_AXI_LSU (
 
 // 状态
     typedef enum logic [2:0]{ 
-        IDLE, AR, R, AW, B
+        IDLE, LOOKUP, AR, R, AW, B
     } state_t;
     state_t state, next;
     reg aw_done, w_done;              // AW / W 是否已被从设备收下(两者可能不同拍完成)
     reg aw_done_next, w_done_next;    // 组合下一拍值(供 always_ff 打拍)
 
+    // Only the two SDRAM ranks are cacheable. Peripheral reads keep their
+    // original address and access size, so accesses with side effects bypass.
+    wire is_sdram = lsu_addr_save[31:27] == 5'h14;
+    wire aligned_load = (io_type_save == 2'b00)
+                     || (io_type_save == 2'b01 && !lsu_addr_save[0])
+                     || (io_type_save == 2'b10 && lsu_addr_save[1:0] == 2'b00);
+    wire cacheable_load = is_sdram && aligned_load;
+    wire cache_hit;
+    wire [31:0] cached_word;
+    wire fill_word = state == R && bus_rvalid && cacheable_load && bus_rresp == 2'b00;
+
+    ysyx_26040135_dcache dcache (
+        .clock(clock),
+        .reset(reset),
+        .addr(lsu_addr_save),
+        .hit(cache_hit),
+        .data(cached_word),
+        .fill(fill_word),
+        .fill_data(bus_rdata),
+        .store_done(state == B && bus_bvalid && is_sdram),
+        .store_ok(bus_bresp == 2'b00),
+        .store_data(bus_wdata),
+        .store_strb(bus_wstrb)
+    );
+
+`ifdef SIM
+    int unsigned dcache_hits, dcache_misses, dcache_bypasses;
+    always @(posedge clock or posedge reset) begin
+        if (reset) begin
+            dcache_hits <= 0;
+            dcache_misses <= 0;
+            dcache_bypasses <= 0;
+        end else if (state == LOOKUP) begin
+            if (!cacheable_load)
+                dcache_bypasses <= dcache_bypasses + 1;
+            else if (cache_hit)
+                dcache_hits <= dcache_hits + 1;
+            else
+                dcache_misses <= dcache_misses + 1;
+        end
+    end
+`endif
 
     always @(posedge clock or posedge reset) begin
         if(reset) begin
@@ -129,6 +171,11 @@ module ysyx_26040135_AXI_LSU (
                 if(!is_ls) begin
                     out_valid <= 1'b1;
                 end
+            end
+
+            if (state == LOOKUP && cacheable_load && cache_hit) begin
+                rdata_out <= cached_word;
+                out_valid <= 1'b1;
             end
 
             if (state == R && bus_rvalid) begin
@@ -168,7 +215,7 @@ module ysyx_26040135_AXI_LSU (
                 end
                 default: ;
             endcase
-        end else begin
+        end else if (!cacheable_load) begin
             case(io_type_save)
                 2'b10: bus_arsize = 3'b010;
                 2'b01: bus_arsize = 3'b001;
@@ -181,7 +228,7 @@ module ysyx_26040135_AXI_LSU (
     always @(*) begin
 
         bus_arvalid = 1'b0;
-        bus_araddr = lsu_addr_save;
+        bus_araddr = cacheable_load ? {lsu_addr_save[31:2], 2'b00} : lsu_addr_save;
         bus_arid = 4'b0000;
         bus_arlen = 8'h00;
         bus_arburst = 2'b00;
@@ -209,12 +256,16 @@ module ysyx_26040135_AXI_LSU (
                 if(in_valid && in_ready) begin   // 只有读写指令的时候才允许触发总线交互
                     if(is_ls) begin
                         if(!io) begin
-                            next = AR;
+                            next = LOOKUP;
                         end else begin
                             next = AW;
                         end   
                     end
                 end
+            end
+
+            LOOKUP: begin
+                next = (cacheable_load && cache_hit) ? IDLE : AR;
             end
 
             AR: begin
