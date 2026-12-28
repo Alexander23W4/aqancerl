@@ -110,6 +110,7 @@ module ysyx_26040135_AXI_LSU (
         .addr(lsu_addr_save),
         .hit(cache_hit),
         .data(cached_word),
+        .load_lookup(state == LOOKUP && cacheable_load),
         .fill(fill_word),
         .fill_data(bus_rdata),
         .store_done(state == B && bus_bvalid && is_sdram),

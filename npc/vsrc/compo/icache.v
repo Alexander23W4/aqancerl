@@ -43,9 +43,9 @@ module ysyx_26040135_AXI_ICACHE (
     localparam [7:0] ARLEN     = 8'(LINE_WORDS - 1);    // arlen设置成 n-1
 
 
-    logic [CACHE_LINE_BITS-1:0] icache [0:ICACHE_LINE_AMT-1];
-    logic [TAG_LEN-1:0]         tag    [0:ICACHE_LINE_AMT-1];    // 不同tag相同index都可以占据同一个set
-    logic [LINE_WORDS-1:0]      valid  [0:ICACHE_LINE_AMT-1];
+    logic [CACHE_LINE_BITS-1:0] icache [0:2*ICACHE_LINE_AMT-1];
+    logic [TAG_LEN-1:0]         tag    [0:2*ICACHE_LINE_AMT-1];    // 不同tag相同index都可以占据同一个set
+    logic [LINE_WORDS-1:0]      valid  [0:2*ICACHE_LINE_AMT-1];
 
     logic [1:0]            rresp_save;
     logic [BEAT_LEN-1:0]   beat;
@@ -70,13 +70,24 @@ module ysyx_26040135_AXI_ICACHE (
     wire [31:0] refill_word = sdram_fetch ? 32'(beat) : current_word;
 
     // 数组读取使用连续赋值，组合块只读取选出的结果。
-    wire [TAG_LEN-1:0] lookup_tag;
-    wire               lookup_valid;
-    wire [31:0]        lookup_instr;
+    wire [INDEX_LEN:0] way0_slot = {current_index, 1'b0};
+    wire [INDEX_LEN:0] way1_slot = {current_index, 1'b1};
+    wire way0_match = |valid[way0_slot] && tag[way0_slot] == current_tag;
+    wire way1_match = |valid[way1_slot] && tag[way1_slot] == current_tag;
+    wire way0_hit = way0_match && valid[way0_slot][current_word];
+    wire way1_hit = way1_match && valid[way1_slot][current_word];
+    wire lookup_hit = way0_hit || way1_hit;
+    wire [INDEX_LEN:0] hit_slot = {current_index, way1_hit};
+    wire [31:0] lookup_instr = icache[hit_slot][current_word*32 +: 32];
 
-    assign lookup_tag   = tag[current_index];
-    assign lookup_valid = valid[current_index][current_word];
-    assign lookup_instr = icache[current_index][current_word*32 +: 32];
+    // Prefer the existing tag (partial flash/SRAM fill), then an empty
+    // way, then the least recently used way. Pin the choice for the refill.
+    logic [ICACHE_LINE_AMT-1:0] lru;
+    wire victim_way = way0_match ? 1'b0 : way1_match ? 1'b1 :
+                      !(|valid[way0_slot]) ? 1'b0 : !(|valid[way1_slot]) ? 1'b1 :
+                      lru[current_index];
+    logic refill_way;
+    wire [INDEX_LEN:0] refill_slot = {current_index, refill_way};
 
     typedef enum logic [1:0] {
         IDLE,
@@ -91,8 +102,10 @@ module ysyx_26040135_AXI_ICACHE (
             state <= IDLE;
             rresp_save <= 2'b00;
             refill_flushed <= 1'b0;
+            lru <= '0;
+            refill_way <= 1'b0;
 
-            for (int i = 0; i < ICACHE_LINE_AMT; i++) begin
+            for (int i = 0; i < 2*ICACHE_LINE_AMT; i++) begin
                 valid[i] <= '0;
             end
         end else begin
@@ -101,33 +114,38 @@ module ysyx_26040135_AXI_ICACHE (
             if (state == IDLE && fetch_valid) begin
                 rresp_save <= 2'b00;
                 refill_flushed <= icache_flush;
+                if (next == MISS_AR)
+                    refill_way <= victim_way;
+                else if (lookup_hit && rresp_save == 2'b00 && fetch_addr[1:0] == 2'b00)
+                    lru[current_index] <= !way1_hit;
             end
 
             if (state == MISS_AR) begin
                 beat <= '0;
                 // A different tag replaces the whole line. Single-word
                 // refills for the same tag preserve the other valid words.
-                if (tag[current_index] != current_tag || sdram_fetch)
-                    valid[current_index] <= '0;
+                if (tag[refill_slot] != current_tag || sdram_fetch)
+                    valid[refill_slot] <= '0;
             end
 
             if (icache_flush) begin
                 refill_flushed <= 1'b1;
-                for (int i = 0; i < ICACHE_LINE_AMT; i++) begin
+                for (int i = 0; i < 2*ICACHE_LINE_AMT; i++) begin
                     valid[i] <= '0;
                 end
             end
 
             if (state == MISS_R && mbus_rvalid) begin
                 if (mbus_rresp == 2'b00) begin
-                    icache[current_index][refill_word*32 +: 32] <= mbus_rdata;
+                    icache[refill_slot][refill_word*32 +: 32] <= mbus_rdata;
 
                     if (mbus_rlast && rresp_save == 2'b00 && !icache_flush && !refill_flushed) begin
                         if (sdram_fetch)
-                            valid[current_index] <= '1;
+                            valid[refill_slot] <= '1;
                         else
-                            valid[current_index][current_word] <= 1'b1;
-                        tag[current_index] <= current_tag;
+                            valid[refill_slot][current_word] <= 1'b1;
+                        tag[refill_slot] <= current_tag;
+                        lru[current_index] <= !refill_way;
                     end
                 end else begin
                     rresp_save <= mbus_rresp;
@@ -163,7 +181,7 @@ module ysyx_26040135_AXI_ICACHE (
                         instr_valid = 1'b1;
                         fetch_error = 2'b10;
                     end
-                    else if(current_tag == lookup_tag && lookup_valid == 1'b1) begin    // cache hit
+                    else if(lookup_hit) begin    // cache hit
                         instr_valid = 1'b1;
                         instr = lookup_instr; 
                     end else begin
