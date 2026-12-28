@@ -148,6 +148,10 @@ void prt_gprs() {
 
 
 void statistical_print(){
+    unsigned sdram_reads, sdram_bursts, sdram_beats, sdram_cycles;
+    top->sdram_read_stats(&sdram_reads, &sdram_bursts, &sdram_beats, &sdram_cycles);
+    printf("[SDRAM_READ] requests=%u bursts=%u beats=%u active_cycles=%u\n",
+           sdram_reads, sdram_bursts, sdram_beats, sdram_cycles);
     unsigned dcache_hits, dcache_misses, dcache_bypasses;
     top->dcache_stats(&dcache_hits, &dcache_misses, &dcache_bypasses);
     printf("[DCACHE] hits=%u misses=%u bypasses=%u\n",

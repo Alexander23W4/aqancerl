@@ -27,7 +27,7 @@ module ysyx_26040135_AXI_ICACHE (
     input  icache_flush
 );
 
-    `define ysyx_26040135_ICACHE_LINE_BYTES 4      // 对应 OFFSET
+    `define ysyx_26040135_ICACHE_LINE_BYTES 16     // 对应 OFFSET
     `define ysyx_26040135_ICACHE_LINE_AMT   4       // 对应 INDEX
 
     parameter ICACHE_LINE_BYTES = `ysyx_26040135_ICACHE_LINE_BYTES;
@@ -45,10 +45,11 @@ module ysyx_26040135_AXI_ICACHE (
 
     logic [CACHE_LINE_BITS-1:0] icache [0:ICACHE_LINE_AMT-1];
     logic [TAG_LEN-1:0]         tag    [0:ICACHE_LINE_AMT-1];    // 不同tag相同index都可以占据同一个set
-    logic                       valid  [0:ICACHE_LINE_AMT-1];
+    logic [LINE_WORDS-1:0]      valid  [0:ICACHE_LINE_AMT-1];
 
     logic [1:0]            rresp_save;
     logic [BEAT_LEN-1:0]   beat;
+    logic                  refill_flushed;
 
     logic [TAG_LEN-1:0]    current_tag;       // 每个set要存下来一个tag来说明现在是哪个tag的这个index占据此set
     logic [INDEX_LEN-1:0]  current_index;     // index是用来判断 选取/存储到 哪个set的
@@ -59,6 +60,14 @@ module ysyx_26040135_AXI_ICACHE (
     assign current_word  = 32'(fetch_addr[OFFSET_LEN-1:0]) >> 2;
 
     wire [31:0] line_addr = {fetch_addr[31:OFFSET_LEN], {OFFSET_LEN{1'b0}}};   // 突发的读的起始地址 offset对齐
+    // The SDRAM slave supports AXI INCR bursts. Keep single-word transactions
+    // when fetching from flash, SRAM or any other target.
+`ifdef NPC_SIM
+    wire sdram_fetch = 1'b0;
+`else
+    wire sdram_fetch = fetch_addr[31:27] == 5'h14;
+`endif
+    wire [31:0] refill_word = sdram_fetch ? 32'(beat) : current_word;
 
     // 数组读取使用连续赋值，组合块只读取选出的结果。
     wire [TAG_LEN-1:0] lookup_tag;
@@ -66,7 +75,7 @@ module ysyx_26040135_AXI_ICACHE (
     wire [31:0]        lookup_instr;
 
     assign lookup_tag   = tag[current_index];
-    assign lookup_valid = valid[current_index];
+    assign lookup_valid = valid[current_index][current_word];
     assign lookup_instr = icache[current_index][current_word*32 +: 32];
 
     typedef enum logic [1:0] {
@@ -81,33 +90,43 @@ module ysyx_26040135_AXI_ICACHE (
         if (reset) begin
             state <= IDLE;
             rresp_save <= 2'b00;
+            refill_flushed <= 1'b0;
 
             for (int i = 0; i < ICACHE_LINE_AMT; i++) begin
-                valid[i] <= 1'b0;
+                valid[i] <= '0;
             end
         end else begin
             state <= next;
 
             if (state == IDLE && fetch_valid) begin
                 rresp_save <= 2'b00;
+                refill_flushed <= icache_flush;
             end
 
             if (state == MISS_AR) begin
                 beat <= '0;
+                // A different tag replaces the whole line. Single-word
+                // refills for the same tag preserve the other valid words.
+                if (tag[current_index] != current_tag || sdram_fetch)
+                    valid[current_index] <= '0;
             end
 
             if (icache_flush) begin
+                refill_flushed <= 1'b1;
                 for (int i = 0; i < ICACHE_LINE_AMT; i++) begin
-                    valid[i] <= 1'b0;
+                    valid[i] <= '0;
                 end
             end
 
             if (state == MISS_R && mbus_rvalid) begin
                 if (mbus_rresp == 2'b00) begin
-                    icache[current_index][beat*32 +: 32] <= mbus_rdata;
+                    icache[current_index][refill_word*32 +: 32] <= mbus_rdata;
 
-                    if (mbus_rlast) begin
-                        valid[current_index] <= 1'b1;
+                    if (mbus_rlast && rresp_save == 2'b00 && !icache_flush && !refill_flushed) begin
+                        if (sdram_fetch)
+                            valid[current_index] <= '1;
+                        else
+                            valid[current_index][current_word] <= 1'b1;
                         tag[current_index] <= current_tag;
                     end
                 end else begin
@@ -124,9 +143,9 @@ module ysyx_26040135_AXI_ICACHE (
 
         mbus_arvalid = (state === MISS_AR);
         mbus_rready  = (state === MISS_R) && (mbus_rvalid === 1'b1);
-        mbus_araddr  = line_addr;
+        mbus_araddr  = sdram_fetch ? line_addr : {fetch_addr[31:2], 2'b00};
         mbus_arid    = 4'b0000;
-        mbus_arlen   = ARLEN;
+        mbus_arlen   = sdram_fetch ? ARLEN : 8'b0;
         mbus_arsize  = 3'b010;  // 每拍 4 字节
         mbus_arburst = 2'b01;   // INCR
 

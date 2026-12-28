@@ -1,5 +1,44 @@
 // DPI-C interfaces(SV feature):
 
+wire sdram_ar = bus_master_arvalid && bus_master_arready
+             && bus_master_araddr[31:27] == 5'h14;
+wire read_beat = bus_master_rvalid && bus_master_rready;
+logic sdram_read_active;
+int unsigned sdram_reads, sdram_bursts, sdram_beats, sdram_read_cycles;
+
+always @(posedge clock or posedge reset) begin
+    if (reset) begin
+        sdram_read_active <= 1'b0;
+        sdram_reads <= 0;
+        sdram_bursts <= 0;
+        sdram_beats <= 0;
+        sdram_read_cycles <= 0;
+    end else begin
+        if (sdram_ar) begin
+            sdram_read_active <= 1'b1;
+            sdram_reads <= sdram_reads + 1;
+            if (bus_master_arlen != 0)
+                sdram_bursts <= sdram_bursts + 1;
+        end
+        if (sdram_read_active) begin
+            sdram_read_cycles <= sdram_read_cycles + 1;
+            if (read_beat) begin
+                sdram_beats <= sdram_beats + 1;
+                if (bus_master_rlast)
+                    sdram_read_active <= 1'b0;
+            end
+        end
+    end
+end
+
+export "DPI-C" function sdram_read_stats;
+function void sdram_read_stats(output int unsigned reads, bursts, beats, cycles);
+    reads = sdram_reads;
+    bursts = sdram_bursts;
+    beats = sdram_beats;
+    cycles = sdram_read_cycles;
+endfunction
+
 export "DPI-C" function dcache_stats;
 function void dcache_stats(output int unsigned hits, misses, bypasses);
     hits = lsu.dcache_hits;

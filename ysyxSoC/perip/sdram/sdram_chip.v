@@ -42,84 +42,39 @@ module sdram_chip(
     reg [15:0] memory [0:3][0:8191][0:511];  
 
 
-    localparam IDLE = 1'b0, READ = 1'b1;
-
-    reg state, next;
-    reg [12:0] Mode_Reg;
-    reg [2:0] cas_counter;
-
-    reg [8:0] cur_a;    // 突发传输的当前列地址
-    reg [1:0] cur_ba;
-    reg [12:0] active_row [0:3];  // ACTIVE 命令激活的行, 每个 bank 一行
-
-
+    reg [12:0] mode_reg;
+    reg [12:0] active_row [0:3];
     wire [3:0] ctrl = {cs, ras, cas, we};
 
-    wire dq_oe = cke && (state == READ) && (cas_counter == 3'd0);
-
-    assign dq = dq_oe ? memory[cur_ba][active_row[cur_ba]][cur_a] : 16'hzzzz;
-
-    always @(*) begin
-    next = state;
-
-    case (state)
-
-        IDLE: begin
-            if (ctrl == 4'b0101) begin   // READ
-                next = READ;
-            end 
-        end
-
-        READ: begin
-            if (cas_counter == 3'b0) begin   
-                next = IDLE;
-            end
-        end
-
-        
-
-    endcase
-    end
+    // BL=1: each READ yields one word after CAS latency. Capture the data
+    // when accepting the command so successive READs can overlap.
+    reg [6:0] read_valid;
+    reg [15:0] read_data [0:6];
+    wire [2:0] cas_latency = mode_reg[6:4];
+    wire [2:0] cas_slot = cas_latency - 3'd1;
+    assign dq = cke && cas_latency != 0 && read_valid[cas_slot]
+              ? read_data[cas_slot] : 16'hzzzz;
 
     always @(posedge clk) begin
         if (!cke) begin
-            state <= IDLE;
-
-            Mode_Reg <= 13'b0;
-            cas_counter <= 3'b0;
-            cur_a <= 9'b0;
-            cur_ba <= 2'b0;
-
+            mode_reg <= 0;
+            read_valid <= 0;
         end else begin
-            state <= next;
+            read_valid <= {read_valid[5:0], ctrl == 4'b0101};
+            for (integer stage = 1; stage < 7; stage = stage + 1)
+                if (read_valid[stage - 1])
+                    read_data[stage] <= read_data[stage - 1];
 
-            case(state)
-            IDLE: begin
-                if (ctrl == 4'b0000) begin  // MODE
-                    Mode_Reg <= a;                        
-                end 
-                else if (ctrl == 4'b0011) begin     // ACTIVE 读行地址
-                    active_row[ba] <= a;                  
-                end
-                else if (ctrl == 4'b0101) begin       // READ  读列地址
-                    cas_counter <= Mode_Reg[6:4] - 3'd1;  
-                    cur_a <= a[8:0];
-                    cur_ba <= ba;
-                end 
-                else if (ctrl == 4'b0100) begin    // WRITE
-                    if (!dqm[0]) memory[ba][active_row[ba]][a[8:0]][7:0]  <= dq[7:0];
+            case (ctrl)
+                4'b0000: mode_reg <= a;
+                4'b0011: active_row[ba] <= a;
+                4'b0101: read_data[0] <= memory[ba][active_row[ba]][a[8:0]];
+                4'b0100: begin
+                    if (!dqm[0]) memory[ba][active_row[ba]][a[8:0]][7:0] <= dq[7:0];
                     if (!dqm[1]) memory[ba][active_row[ba]][a[8:0]][15:8] <= dq[15:8];
                 end
-            end
-
-            READ: begin
-                if(cas_counter != 3'b0) begin
-                    cas_counter <= cas_counter - 3'b1;
-                end
-            end
-
+                default: ;
             endcase
-
         end
     end
 endmodule
